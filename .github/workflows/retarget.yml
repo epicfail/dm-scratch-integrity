@@ -1,0 +1,39 @@
+# Throwaway test repository of dev-methodology, phase 4 block G: changes the base branch of an open
+# pull request with the GITHUB_TOKEN of this workflow (case R11b). Events caused by the
+# GITHUB_TOKEN are expected to start no pull_request_target run.
+name: retarget
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the pull request
+        required: true
+        type: string
+      base:
+        description: New base branch (base/...)
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: write
+defaults:
+  run:
+    shell: bash
+jobs:
+  retarget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Change the base with the GITHUB_TOKEN
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ inputs.pr }}
+          BASE: ${{ inputs.base }}
+        run: |
+          [[ ${PR} =~ ^[1-9][0-9]*$ ]] || { echo "::error::invalid pull request number"; exit 1; }
+          [[ ${BASE} =~ ^base/[a-z0-9-]+$ ]] || { echo "::error::only base/ branches can be used"; exit 1; }
+          jq -c -n --arg base "${BASE}" '{base: $base}' |
+            curl -fsS -X PATCH -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Accept: application/vnd.github+json" \
+              --data-binary @- "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${PR}" > "${RUNNER_TEMP}/pull.json"
+          jq -e -r --arg base "${BASE}" 'select(.base.ref == $base) | "pull request \(.number): base \(.base.ref) \(.base.sha), head \(.head.sha)"' "${RUNNER_TEMP}/pull.json" ||
+            { echo "::error::the base was not changed"; exit 1; }
