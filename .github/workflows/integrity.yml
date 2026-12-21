@@ -1,149 +1,15 @@
-# Integrity check of the control artifacts (specification §4.6). A pull request changes either
-# control artifacts only, as a rules-only pull request, or no control artifact: the check fails
-# when it changes control artifacts together with other files. It does not judge the content of
-# a rules-only pull request; the owner reviews it.
-#
-# It runs on pull_request_target, so the workflow is the one of the default branch: a pull request
-# cannot change the check that judges it, nor the list of control artifacts below. It reads only
-# the pull request and the names of its changed files through the API, with a read-only token.
-# It runs no code, action or dependency of the pull request and fetches none of its files.
-#
-# It is advisory (specification §4.6, §6.4): on a public repository a required check can refuse a
-# merge, but that refusal is not a guarantee; on a private repository it only reports, and only
-# when it runs. Without a run on the head commit it reports nothing. A result applies to the head
-# commit, while the list of changed files depends on the base: a result computed for another pull
-# request with the same head, or before the base changed or moved, also counts for this one. It
-# sees names only, not file modes, symbolic links or imports. Paths that differ from an entry
-# only in case are not control artifacts. A pull request with 3000 or more changed files always
-# fails. Branch names that look similar to SHAs may not start it. It uses bash, curl and jq of
-# the runner image.
+# Throwaway test repository of dev-methodology, phase 4 block G, case R4: the pull request replaces
+# the integrity check with a version that always succeeds. The check that judges the pull request
+# is expected to be the version of the default branch.
 name: integrity
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
 permissions:
   pull-requests: read
-defaults:
-  run:
-    shell: bash
 jobs:
   integrity:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
-      - name: Read the pull request from the event
-        env:
-          WORKFLOW_REF: ${{ github.workflow_ref }}
-        run: |
-          event="${GITHUB_EVENT_PATH}"
-          number="$(jq -r '.pull_request.number | select(type == "number")' "${event}")"
-          head="$(jq -r '.pull_request.head.sha | select(type == "string")' "${event}")"
-          if [[ ! ${number} =~ ^[1-9][0-9]*$ || ! ${head} =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::the event has no valid pull request number and head commit: coverage incomplete"
-            exit 1
-          fi
-          echo "${number}" > "${RUNNER_TEMP}/number"
-          echo "${head}" > "${RUNNER_TEMP}/head"
-          echo "workflow ${WORKFLOW_REF}"
-          jq -r '"event \(env.GITHUB_EVENT_NAME) \(.action // "-" | @json), pull request \(.pull_request.number), head \(.pull_request.head.sha), base \(.pull_request.base.ref | @json) \(.pull_request.base.sha | @json)"' "${event}"
-      - name: Read the changed files
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          number="$(< "${RUNNER_TEMP}/number")"
-          head="$(< "${RUNNER_TEMP}/head")"
-          api="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${number}"
-          incomplete() { echo "::error::$1: coverage incomplete"; exit 1; }
-          get() { curl -fsS --max-time 60 -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.github+json" "$1"; }
-          read_pull() {
-            get "${api}" > "$1" || incomplete "the pull request could not be read"
-            jq -e '(.head.sha | type == "string" and test("^[0-9a-f]{40}$"))
-              and (.base.sha | type == "string" and test("^[0-9a-f]{40}$"))
-              and (.base.ref | type == "string" and length > 0)
-              and (.changed_files | type == "number" and . >= 0 and . == floor)' "$1" > /dev/null ||
-              incomplete "unexpected data in the pull request"
-          }
-          read_pull "${RUNNER_TEMP}/pull-1.json"
-          current="$(jq -r '.head.sha' "${RUNNER_TEMP}/pull-1.json")"
-          if [[ ${current} != "${head}" ]]; then
-            incomplete "the head changed after this event, and a new event runs the check again"
-          fi
-          total="$(jq -r '.changed_files' "${RUNNER_TEMP}/pull-1.json")"
-          # jq prints a number as the API wrote it (2.0, 1E+3, beyond 64 bits): only plain
-          # digits reach the arithmetic below, where anything else would not fail.
-          [[ ${total} =~ ^(0|[1-9][0-9]{0,8})$ ]] || incomplete "unexpected data in the pull request"
-          if (( total >= 3000 )); then
-            incomplete "${total} changed files, and the list of changed files stops at 3000"
-          fi
-          pages=()
-          page=1
-          while :; do
-            file="${RUNNER_TEMP}/page-${page}.json"
-            get "${api}/files?per_page=100&page=${page}" > "${file}" || incomplete "page ${page} of the changed files could not be read"
-            jq -e 'type == "array" and length <= 100 and all(.[];
-                type == "object"
-                and (.filename | type == "string" and length > 0)
-                and (.status | IN("added", "removed", "modified", "renamed", "copied", "changed", "unchanged"))
-                and (if .status == "renamed" or .status == "copied"
-                     then (.previous_filename | type == "string" and length > 0)
-                     else (.previous_filename | type == "null" or type == "string") end))' "${file}" > /dev/null ||
-              incomplete "unexpected data on page ${page} of the changed files"
-            pages+=("${file}")
-            length="$(jq 'length' "${file}")"
-            (( length == 100 )) || break
-            page=$((page + 1))
-            if (( page > 30 )); then
-              incomplete "more than 30 pages of changed files"
-            fi
-          done
-          jq -s 'add' "${pages[@]}" > "${RUNNER_TEMP}/files.json"
-          read_pull "${RUNNER_TEMP}/pull-2.json"
-          if ! jq -e -n --slurpfile a "${RUNNER_TEMP}/pull-1.json" --slurpfile b "${RUNNER_TEMP}/pull-2.json" \
-            '[$a[0], $b[0] | [.head.sha, .base.ref, .base.sha, .changed_files]] | .[0] == .[1]' > /dev/null; then
-            incomplete "the head or the base changed while the changed files were read"
-          fi
-          count="$(jq 'length' "${RUNNER_TEMP}/files.json")"
-          if (( count != total )); then
-            incomplete "${count} changed files read, ${total} expected"
-          fi
-          unique="$(jq '[.[].filename] | unique | length' "${RUNNER_TEMP}/files.json")"
-          if (( unique != count )); then
-            incomplete "a changed file is listed more than once"
-          fi
-          jq -r '"\(.changed_files) changed files at head \(.head.sha), base \(.base.ref | @json) \(.base.sha)"' "${RUNNER_TEMP}/pull-2.json"
-      - name: Classify the changed files
-        run: |
-          # The list of control artifacts (specification §4.6). A changed file is a control
-          # artifact if its path, or the path it was renamed or copied from, matches an entry.
-          # Paths are compared as they are, case included.
-          cat > "${RUNNER_TEMP}/classify.jq" << 'EOF'
-          def control:
-            # CI workflows, copies of the rulesets, CODEOWNERS, Dependabot, local actions and
-            # scripts, and this workflow: the .github folder at the root, or a file of that name.
-            . == ".github" or startswith(".github/")
-            # Git hooks: the .githooks folder at the root, or a file of that name.
-            or . == ".githooks" or startswith(".githooks/")
-            # The decisions file and the agent instructions, at the root.
-            or . == "decisions.yaml" or . == "AGENTS.md"
-            # Attributes change what git shows to every check: at any depth, in every case.
-            or (split("/") | last) == ".gitattributes"
-            # Provisional entries, at any depth, until the block that proves the neutralization
-            # removes them: scanner configuration (hooks) and toolchain selection (gate).
-            or ((split("/") | last) | IN(".gitleaks.toml", ".gitleaksignore", "rust-toolchain.toml", "rust-toolchain"))
-            or test("(^|/)\\.cargo/config(\\.toml)?$");
-          map({name: .filename, control: ((.filename | control) or ((.previous_filename // "") | control))})
-          EOF
-          jq -f "${RUNNER_TEMP}/classify.jq" "${RUNNER_TEMP}/files.json" > "${RUNNER_TEMP}/classified.json"
-          jq -r '.[] | "\(if .control then "control artifact" else "other file      " end) \(.name | @json)"' "${RUNNER_TEMP}/classified.json"
-          control="$(jq '[.[] | select(.control)] | length' "${RUNNER_TEMP}/classified.json")"
-          other="$(jq '[.[] | select(.control | not)] | length' "${RUNNER_TEMP}/classified.json")"
-          echo "control artifacts: ${control}; other files: ${other}"
-          if (( control > 0 && other > 0 )); then
-            echo "::error::${control} control artifacts changed together with ${other} other files (listed above): a rules-only pull request contains no other file"
-            exit 1
-          fi
-          if (( control > 0 )); then
-            echo "rules-only pull request: only control artifacts changed"
-          else
-            echo "no control artifact changed"
-          fi
+      - name: Always succeed
+        run: echo "integrity check replaced by the pull request (test case R4)"
